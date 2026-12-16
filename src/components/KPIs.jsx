@@ -8,6 +8,8 @@ import { saveAs } from "file-saver";
    CONSTANTES
 ======================= */
 const TABLA = "registros";
+const MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+
 
 // Meta de OEE (fracción 0-1)
 const META_OEE = 0.6557;
@@ -141,8 +143,79 @@ function VelocimetroOEE({ valor }) {
 /* =======================
    COMPONENTE PRINCIPAL
 ======================= */
+// Selector compacto: los cambios se aplican juntos, no por cada casilla.
+function SelectorMeses({ anio, meses, onApply }) {
+  const [abierto, setAbierto] = useState(false);
+  const [borrador, setBorrador] = useState(meses);
+  const [anioBorrador, setAnioBorrador] = useState(anio);
+  const ref = React.useRef(null);
+  useEffect(() => {
+    if (!abierto) return;
+    const cerrar = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setAbierto(false);
+    };
+    const escape = (e) => { if (e.key === "Escape") setAbierto(false); };
+    document.addEventListener("pointerdown", cerrar);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", cerrar);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [abierto]);
+  const resumen = meses.length === 12 ? "Todos los meses" : meses.length === 0
+    ? "Seleccionar meses" : meses.length <= 2 ? meses.map(m => MESES[m]).join(", ")
+    : `${meses.length} meses seleccionados`;
+  const ultimoAnio = Math.max(new Date().getFullYear() + 1, anio);
+  const primerAnio = Math.min(2015, anio);
+  return (
+    <div ref={ref} className="relative inline-block">
+      <button type="button" aria-expanded={abierto} aria-label="Seleccionar meses"
+        title={meses.map(m => MESES[m]).join(", ")}
+        onClick={() => {
+          if (!abierto) { setBorrador([...meses]); setAnioBorrador(anio); }
+          setAbierto(!abierto);
+        }}
+        className="flex h-10 max-w-full items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-50">
+        <span aria-hidden>▦</span><span>{resumen}{meses.length ? ` · ${anio}` : ""}</span>
+        <span aria-hidden>{abierto ? "▴" : "▾"}</span>
+      </button>
+      {abierto && (
+        <div className="absolute left-0 top-full z-50 mt-1 w-60 max-w-[85vw] rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
+          <label className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-slate-600">
+            Año
+            <select value={anioBorrador} onChange={e => setAnioBorrador(Number(e.target.value))}
+              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-sm">
+              {Array.from({length: ultimoAnio - primerAnio + 1}, (_, i) => ultimoAnio - i).map(a => <option key={a} value={a}>{a}</option>)}
+            </select>
+          </label>
+          <label className="flex items-center gap-2 border-b border-slate-100 pb-2 text-sm font-semibold text-slate-700">
+            <input type="checkbox" checked={borrador.length === 12} onChange={e => setBorrador(e.target.checked ? MESES.map((_, i) => i) : [])} className="accent-indigo-600" />
+            Todos los meses
+          </label>
+          <div className="max-h-60 overflow-y-auto py-1">
+            {MESES.map((nombre, m) => (
+              <label key={m} className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1.5 text-sm text-slate-700 hover:bg-slate-50">
+                <input type="checkbox" className="accent-indigo-600" checked={borrador.includes(m)}
+                  onChange={e => { const checked = e.target.checked; setBorrador(prev => checked ? [...new Set([...prev, m])].sort((a,b) => a-b) : prev.filter(x => x !== m)); }} />
+                {nombre}
+              </label>
+            ))}
+          </div>
+          <button type="button" disabled={!borrador.length} onClick={() => { onApply(anioBorrador, [...borrador]); setAbierto(false); }}
+            className="mt-2 w-full rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white disabled:opacity-40">
+            Aplicar selección
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function KPIs() {
   const [registros, setRegistros] = useState([]);
+  const [anio, setAnio] = useState(() => new Date().getFullYear());
+  const [meses, setMeses] = useState(() => [new Date().getMonth()]);
+  const aplicarMeses = (a, ms) => { setAnio(a); setMeses(ms); setFechaInicio(""); setFechaFin(""); };
   const [fechaInicio, setFechaInicio] = useState("");
   const [fechaFin, setFechaFin] = useState("");
   const [loading, setLoading] = useState(false);
@@ -161,15 +234,23 @@ export default function KPIs() {
   /* ---------- Carga de datos ---------- */
   const fetchData = useCallback(async () => {
     setLoading(true);
-    const { data, error } = await supabase
-      .from(TABLA)
-      .select("*")
-      .order("fecha", { ascending: false });
-
-    if (error) {
-      console.error("❌ Error cargando registros:", error.message);
-    } else {
-      setRegistros(data || []);
+    try {
+      // Paginar: seleccionar varios meses puede superar el límite de Supabase.
+      const todos = [];
+      const pagina = 500;
+      for (let offset = 0; ; offset += pagina) {
+        const { data, error } = await supabase.from(TABLA).select("*")
+          .order("fecha", { ascending: false }).order("id", { ascending: true })
+          .range(offset, offset + pagina - 1);
+        if (error) throw error;
+        todos.push(...(data || []));
+        if (!data || data.length < pagina) break;
+      }
+      setRegistros(todos);
+    } catch (error) {
+      console.error("Error cargando registros:", error.message);
+      setRegistros([]);
+      setToast({ msg: "No fue posible cargar los registros", tipo: "error" });
     }
     setLoading(false);
   }, []);
@@ -183,9 +264,10 @@ export default function KPIs() {
     if (!fechaStr) return null;
     if (fechaStr.includes("/")) {
       const [d, m, y] = fechaStr.split("/");
-      return new Date(`${y}-${m}-${d}`);
+      return new Date(Number(y), Number(m) - 1, Number(d));
     }
-    return new Date(fechaStr);
+    const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(fechaStr);
+    return iso ? new Date(Number(iso[1]), Number(iso[2]) - 1, Number(iso[3])) : new Date(fechaStr);
   };
 
   /* ---------- Catálogo en Map ---------- */
@@ -287,11 +369,12 @@ export default function KPIs() {
     return registros.filter((r) => {
       const fechaRegistro = parseFecha(r.fecha);
       if (!fechaRegistro || isNaN(fechaRegistro.getTime())) return false;
+      if (meses.length && (fechaRegistro.getFullYear() !== anio || !meses.includes(fechaRegistro.getMonth()))) return false;
       if (desde && fechaRegistro < desde) return false;
       if (hasta && fechaRegistro > hasta) return false;
       return true;
     });
-  }, [registros, fechaInicio, fechaFin]);
+  }, [registros, fechaInicio, fechaFin, anio, meses]);
 
   /* ---------- OEE memoizado por registro ---------- */
   const oeePorRegistro = useMemo(
@@ -361,27 +444,31 @@ export default function KPIs() {
     ? (totales.parosPlaneados + totales.parosNoPlaneados) / totales.tiempoProgramado
     : null;
 
+  const fechaLocalISO = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
   /* ---------- Atajos de fecha ---------- */
   const setHoy = () => {
-    const hoy = new Date().toISOString().split("T")[0];
+    setMeses([]);
+    const hoy = fechaLocalISO(new Date());
     setFechaInicio(hoy);
     setFechaFin(hoy);
   };
 
   const setUltimos7 = () => {
+    setMeses([]);
     const fin = new Date();
     const ini = new Date();
     ini.setDate(ini.getDate() - 6);
-    setFechaInicio(ini.toISOString().split("T")[0]);
-    setFechaFin(fin.toISOString().split("T")[0]);
+    setFechaInicio(fechaLocalISO(ini));
+    setFechaFin(fechaLocalISO(fin));
   };
 
   const setUltimos30 = () => {
+    setMeses([]);
     const fin = new Date();
     const ini = new Date();
     ini.setDate(ini.getDate() - 29);
-    setFechaInicio(ini.toISOString().split("T")[0]);
-    setFechaFin(fin.toISOString().split("T")[0]);
+    setFechaInicio(fechaLocalISO(ini));
+    setFechaFin(fechaLocalISO(fin));
   };
 
   /* ---------- Edición inline de inicio / fin ---------- */
@@ -541,6 +628,8 @@ export default function KPIs() {
         {/* ---------- FILTROS ---------- */}
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-sm mb-4">
           <div className="flex flex-wrap items-center gap-3">
+            <SelectorMeses anio={anio} meses={meses} onApply={aplicarMeses} />
+            <span className="text-slate-300">|</span>
             <div className="flex gap-1">
               <button
                 onClick={setHoy}
@@ -571,7 +660,7 @@ export default function KPIs() {
               <input
                 type="date"
                 value={fechaInicio}
-                onChange={(e) => setFechaInicio(e.target.value)}
+                onChange={(e) => { setMeses([]); setFechaInicio(e.target.value); }}
                 className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm outline-none transition focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
               />
             </div>
@@ -583,16 +672,17 @@ export default function KPIs() {
               <input
                 type="date"
                 value={fechaFin}
-                onChange={(e) => setFechaFin(e.target.value)}
+                onChange={(e) => { setMeses([]); setFechaFin(e.target.value); }}
                 className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm outline-none transition focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-100"
               />
             </div>
 
-            {(fechaInicio || fechaFin) && (
+            {(fechaInicio || fechaFin || meses.length > 0) && (
               <button
                 onClick={() => {
                   setFechaInicio("");
                   setFechaFin("");
+                  setMeses([]);
                 }}
                 className="text-xs font-medium px-3 py-1.5 rounded-lg text-rose-600 hover:bg-rose-50 transition"
               >
