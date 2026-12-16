@@ -296,26 +296,48 @@ function agregarOEE(calculos) {
    4. HOOKS
 ========================================================= */
 
-function useDashboardData(anio, mes, diaSeleccionado = null) {
-  const hoy = useMemo(() => new Date(), []);
+// Cada mes se consulta por separado: no incluye meses intermedios no elegidos.
+async function consultarRangos(tabla, columnas, rangos) {
+  const pagina = 500;
+  const grupos = await Promise.all(rangos.map(async r => {
+    const filas = [];
+    for (let offset = 0; ; offset += pagina) {
+      let q = supabase.from(tabla).select(columnas).gte("fecha", r.inicio)
+        .lte("fecha", r.fin).order("fecha", { ascending: true });
+      if (tabla === "registros") q = q.order("id", { ascending: true });
+      const { data, error } = await q.range(offset, offset + pagina - 1);
+      if (error) return { data: null, error };
+      filas.push(...(data || []));
+      if (!data || data.length < pagina) return { data: filas, error: null };
+    }
+  }));
+  const fallo = grupos.find(g => g.error);
+  return fallo || { data: grupos.flatMap(g => g.data), error: null };
+}
 
-  const rango = useMemo(() => {
-    const base = calcularRango(anio, mes, hoy);
-    if (base.fin && diaSeleccionado) {
+function useDashboardData(anio, meses, diaSeleccionado = null) {
+  const hoy = useMemo(() => new Date(), []);
+  const rangos = useMemo(() => meses.map(m => {
+    const base = calcularRango(anio, m, hoy);
+    if (meses.length === 1 && base.fin && diaSeleccionado) {
       const diaMax = Number(base.fin.split("-")[2]);
-      const dia = Math.min(Math.max(diaSeleccionado, 1), diaMax);
-      return { ...base, fin: fechaISO(anio, mes, dia) };
+      return { ...base, fin: fechaISO(anio, m, Math.min(Math.max(diaSeleccionado, 1), diaMax)) };
     }
     return base;
-  }, [anio, mes, hoy, diaSeleccionado]);
-
-  const rangoPrev = useMemo(() => rangoMesAnterior(anio, mes), [anio, mes]);
-
+  }), [anio, meses, hoy, diaSeleccionado]);
+  const rangosActivos = useMemo(() => rangos.filter(r => r.fin), [rangos]);
+  const rango = useMemo(() => ({
+    inicio: rangosActivos[0]?.inicio || rangos[0]?.inicio || null,
+    fin: rangosActivos[rangosActivos.length - 1]?.fin || null,
+    futuro: rangos.length > 0 && rangos.every(r => r.futuro),
+  }), [rangos, rangosActivos]);
+  // La comparación con el mes anterior solo es válida para una selección mensual.
+  const rangosPrev = useMemo(() => meses.length === 1 ? [rangoMesAnterior(anio, meses[0])] : [], [anio, meses]);
   const cacheKey = useMemo(() => {
     const vista = diaSeleccionado == null ? "mes" : `dia-${pad(diaSeleccionado)}`;
-    return `transmetal_dashboard:${anio}-${pad(mes + 1)}:${vista}`;
-  }, [anio, mes, diaSeleccionado]);
-
+    return `transmetal_dashboard:v2:${anio}:${meses.map(m => pad(m+1)).join(",")}:${vista}:${rango.fin || "sin-datos"}`;
+  }, [anio, meses, diaSeleccionado, rango.fin]);
+  const solicitud = React.useRef(0);
   const datosVacios = {
     registros: [],
     produccion: [],
@@ -344,6 +366,7 @@ function useDashboardData(anio, mes, diaSeleccionado = null) {
   });
 
   const cargar = useCallback(async () => {
+    const id = ++solicitud.current;
     if (!rango.fin) {
       setData(datosVacios);
       setEstado({
@@ -366,34 +389,18 @@ function useDashboardData(anio, mes, diaSeleccionado = null) {
         ultimaActualizacion: cache.guardadoEn || null,
       });
     } else {
+      setData(datosVacios);
       setEstado((prev) => ({ ...prev, loading: true, error: null }));
     }
 
     try {
       const [reg, prod, regPrev, prodPrev] = await Promise.all([
-        supabase
-          .from("registros")
-          .select("*")
-          .gte("fecha", rango.inicio)
-          .lte("fecha", rango.fin)
-          .order("fecha", { ascending: true }),
-        supabase
-          .from("produccion_diaria")
-          .select("fecha, meta_carretas, real_carretas")
-          .gte("fecha", rango.inicio)
-          .lte("fecha", rango.fin)
-          .order("fecha", { ascending: true }),
-        supabase
-          .from("registros")
-          .select("*")
-          .gte("fecha", rangoPrev.inicio)
-          .lte("fecha", rangoPrev.fin),
-        supabase
-          .from("produccion_diaria")
-          .select("fecha, meta_carretas, real_carretas")
-          .gte("fecha", rangoPrev.inicio)
-          .lte("fecha", rangoPrev.fin),
+        consultarRangos("registros", "*", rangosActivos),
+        consultarRangos("produccion_diaria", "fecha, meta_carretas, real_carretas", rangosActivos),
+        consultarRangos("registros", "*", rangosPrev),
+        consultarRangos("produccion_diaria", "fecha, meta_carretas, real_carretas", rangosPrev),
       ]);
+      if (id !== solicitud.current) return;
 
       const respuestas = [reg, prod, regPrev, prodPrev];
       const errores = respuestas.filter((r) => r.error);
@@ -447,6 +454,7 @@ function useDashboardData(anio, mes, diaSeleccionado = null) {
         ultimaActualizacion: guardadoEn,
       });
     } catch (err) {
+      if (id !== solicitud.current) return;
       console.error("Error de conexión al cargar Dashboard:", err);
 
       if (cache) {
@@ -466,10 +474,11 @@ function useDashboardData(anio, mes, diaSeleccionado = null) {
         });
       }
     }
-  }, [rango, rangoPrev, cacheKey, leerCache]);
+  }, [rango, rangosActivos, rangosPrev, cacheKey, leerCache]);
 
   useEffect(() => {
     cargar();
+    return () => { solicitud.current++; };
   }, [cargar]);
 
   useEffect(() => {
@@ -830,7 +839,7 @@ function TrendChart({ datos, dark = false, fill = false }) {
         ))}
 
         {datos.map((d, i) => {
-          const paso = datos.length <= 10 ? 2 : 5;
+          const paso = Math.max(2, Math.ceil(datos.length / 10));
           const mostrar = i === 0 || i === datos.length - 1 || i % paso === 0;
           if (!mostrar) return null;
           return (
@@ -842,7 +851,7 @@ function TrendChart({ datos, dark = false, fill = false }) {
               fontSize="11"
               fill="#64748b"
             >
-              {d.dia}
+              {d.fecha ? formatearFecha(d.fecha).slice(0, 5) : d.dia}
             </text>
           );
         })}
@@ -927,53 +936,70 @@ function SafetyBanner({ anios, dias, dark = false }) {
   );
 }
 
-function MonthSelector({ anio, mes, rango, onChange, onRefresh, loading }) {
+// Selector compacto: los cambios se aplican juntos, no por cada casilla.
+function SelectorMeses({ anio, meses, onApply }) {
+  const [abierto, setAbierto] = useState(false);
+  const [borrador, setBorrador] = useState(meses);
+  const [anioBorrador, setAnioBorrador] = useState(anio);
+  const ref = React.useRef(null);
+  useEffect(() => {
+    if (!abierto) return;
+    const cerrar = (e) => {
+      if (ref.current && !ref.current.contains(e.target)) setAbierto(false);
+    };
+    const escape = (e) => { if (e.key === "Escape") setAbierto(false); };
+    document.addEventListener("pointerdown", cerrar);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", cerrar);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [abierto]);
+  const resumen = meses.length === 12 ? "Todos los meses" : meses.length === 0
+    ? "Seleccionar meses" : meses.length <= 2 ? meses.map(m => MESES[m]).join(", ")
+    : `${meses.length} meses seleccionados`;
+  const ultimoAnio = Math.max(new Date().getFullYear() + 1, anio);
+  const primerAnio = Math.min(2015, anio);
   return (
-    <div className="flex items-center gap-2">
-      <button
-        onClick={() => onChange(-1)}
-        aria-label="Mes anterior"
-        className="h-10 w-10 rounded-lg border transition hover:bg-slate-50 focus:outline-none focus:ring-2"
-        style={{ borderColor: MARCA.primarioBorder, color: MARCA.primario }}
-      >
-        ‹
+    <div ref={ref} className="relative inline-block">
+      <button type="button" aria-expanded={abierto} aria-label="Seleccionar meses"
+        title={meses.map(m => MESES[m]).join(", ")}
+        onClick={() => {
+          if (!abierto) { setBorrador([...meses]); setAnioBorrador(anio); }
+          setAbierto(!abierto);
+        }}
+        className="flex h-10 max-w-full items-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-sm font-medium text-slate-700 hover:bg-slate-50">
+        <span aria-hidden>▦</span><span>{resumen}{meses.length ? ` · ${anio}` : ""}</span>
+        <span aria-hidden>{abierto ? "▴" : "▾"}</span>
       </button>
-
-      <div
-        className="min-w-[180px] rounded-lg border bg-white px-4 py-1.5 text-center"
-        style={{ borderColor: MARCA.primarioBorder }}
-      >
-        <p
-          className="text-base font-bold uppercase tracking-wide"
-          style={{ color: MARCA.primario }}
-        >
-          {MESES[mes]} {anio}
-        </p>
-        {rango.fin && (
-          <p className="text-[11px] text-slate-500 tabular-nums">
-            {formatearFecha(rango.inicio)} — {formatearFecha(rango.fin)}
-          </p>
-        )}
-      </div>
-
-      <button
-        onClick={() => onChange(1)}
-        aria-label="Mes siguiente"
-        className="h-10 w-10 rounded-lg border transition hover:bg-slate-50 focus:outline-none focus:ring-2"
-        style={{ borderColor: MARCA.primarioBorder, color: MARCA.primario }}
-      >
-        ›
-      </button>
-
-      <button
-        onClick={onRefresh}
-        disabled={loading}
-        aria-label={loading ? "Cargando datos" : "Actualizar datos"}
-        className="ml-1 h-10 rounded-lg px-3 text-xs font-semibold text-white shadow-sm transition hover:opacity-90 disabled:opacity-50"
-        style={{ backgroundColor: MARCA.primario }}
-      >
-        {loading ? "…" : "↻"}
-      </button>
+      {abierto && (
+        <div className="absolute left-0 top-full z-50 mt-1 w-60 max-w-[85vw] rounded-xl border border-slate-200 bg-white p-3 shadow-lg">
+          <label className="mb-2 flex items-center justify-between gap-2 text-xs font-medium text-slate-600">
+            Año
+            <select value={anioBorrador} onChange={e => setAnioBorrador(Number(e.target.value))}
+              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-sm">
+              {Array.from({length: ultimoAnio - primerAnio + 1}, (_, i) => ultimoAnio - i).map(a => <option key={a} value={a}>{a}</option>)}
+            </select>
+          </label>
+          <label className="flex items-center gap-2 border-b border-slate-100 pb-2 text-sm font-semibold text-slate-700">
+            <input type="checkbox" checked={borrador.length === 12} onChange={e => setBorrador(e.target.checked ? MESES.map((_, i) => i) : [])} className="accent-indigo-600" />
+            Todos los meses
+          </label>
+          <div className="max-h-60 overflow-y-auto py-1">
+            {MESES.map((nombre, m) => (
+              <label key={m} className="flex cursor-pointer items-center gap-2 rounded-md px-1 py-1.5 text-sm text-slate-700 hover:bg-slate-50">
+                <input type="checkbox" className="accent-indigo-600" checked={borrador.includes(m)}
+                  onChange={e => { const checked = e.target.checked; setBorrador(prev => checked ? [...new Set([...prev, m])].sort((a,b) => a-b) : prev.filter(x => x !== m)); }} />
+                {nombre}
+              </label>
+            ))}
+          </div>
+          <button type="button" disabled={!borrador.length} onClick={() => { onApply(anioBorrador, [...borrador]); setAbierto(false); }}
+            className="mt-2 w-full rounded-lg bg-slate-900 px-3 py-2 text-xs font-semibold text-white disabled:opacity-40">
+            Aplicar selección
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -1519,7 +1545,7 @@ function PantallaProduccion({
           >
             {diaSeleccionado
               ? `Cumplimiento acumulado al día ${diaSeleccionado}`
-              : "Cumplimiento acumulado del mes"}
+              : "Cumplimiento acumulado del período"}
           </h2>
         </div>
         <span
@@ -1572,7 +1598,7 @@ function PantallaProduccion({
           estado={brechaProd >= 0 ? "verde" : "rojo"}
         />
         <KpiTV
-          titulo={ultimoDia.dia ? `Día ${ultimoDia.dia} · cierre` : "Último día"}
+          titulo={ultimoDia.dia ? `${formatearFecha(ultimoDia.fecha).slice(0, 5)} · cierre` : "Último día"}
           valor={
             ultimoDia.cumplimiento != null
               ? `${(ultimoDia.cumplimiento * 100).toFixed(1)}%`
@@ -1801,7 +1827,8 @@ function PantallaDisponibilidad({ oee, estadoDisp }) {
 export default function Dashboard() {
   const hoy = useMemo(() => new Date(), []);
   const [anio, setAnio] = useState(hoy.getFullYear());
-  const [mes, setMes] = useState(hoy.getMonth());
+  const [meses, setMeses] = useState([hoy.getMonth()]);
+  const mes = meses[0];
   const [diaSeleccionado, setDiaSeleccionado] = useState(null);
   const [modoTV, setModoTV] = useState(false);
   const [pantalla, setPantalla] = useState(0);
@@ -1820,7 +1847,7 @@ export default function Dashboard() {
     loading,
     error,
     recargar,
-  } = useDashboardData(anio, mes, diaSeleccionado);
+  } = useDashboardData(anio, meses, diaSeleccionado);
 
   useAutoRefresh(modoTV, recargar, 300000);
 
@@ -1874,12 +1901,12 @@ export default function Dashboard() {
   const estadoCal = estadoKPI(oee.calidad, METAS.CALIDAD);
   const estadoDes = estadoKPI(oee.desempeno, METAS.DESEMPENO);
 
-  const cambiarMes = (delta) => {
-    const d = new Date(anio, mes + delta, 1);
-    setAnio(d.getFullYear());
-    setMes(d.getMonth());
+  const aplicarMeses = (a, ms) => {
+    setAnio(a);
+    setMeses([...new Set(ms)].sort((x,y) => x-y));
     setDiaSeleccionado(null);
   };
+  const etiquetaPeriodo = meses.length === 12 ? `Todos los meses · ${anio}` : `${meses.map(m => MESES[m].slice(0, 3)).join(", ")} · ${anio}`;
 
   const sinDatos = !rango.fin;
 
@@ -1990,20 +2017,13 @@ export default function Dashboard() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <DayNavigator
-                mes={mes}
-                rango={rango}
-                diaSeleccionado={diaSeleccionado}
-                onChange={setDiaSeleccionado}
-              />
-              <MonthSelector
-                anio={anio}
-                mes={mes}
-                rango={rango}
-                onChange={cambiarMes}
-                onRefresh={recargar}
-                loading={loading}
-              />
+              <SelectorMeses anio={anio} meses={meses} onApply={aplicarMeses} />
+              {meses.length === 1 && (
+                <DayNavigator mes={mes} rango={rango} diaSeleccionado={diaSeleccionado} onChange={setDiaSeleccionado} />
+              )}
+              <button type="button" onClick={recargar} disabled={loading} aria-label="Actualizar datos"
+                className="h-10 rounded-lg px-3 text-xs font-semibold text-white shadow-sm disabled:opacity-50"
+                style={{ backgroundColor: MARCA.primario }}>{loading ? "…" : "↻"}</button>
             </div>
           </header>
 
@@ -2023,10 +2043,10 @@ export default function Dashboard() {
               <p className="text-base font-semibold text-slate-700">
                 {rango.futuro
                   ? "El período seleccionado aún no ha ocurrido."
-                  : "Aún no hay días cerrados para este mes."}
+                  : "Aún no hay días cerrados para el período."}
               </p>
               <p className="mt-1 text-sm text-slate-500">
-                Selecciona otro mes o vuelve al período actual.
+                Selecciona otros meses o vuelve al período actual.
               </p>
             </div>
           )}
@@ -2049,7 +2069,7 @@ export default function Dashboard() {
                       <h2 className="text-xl font-black text-slate-900">
                         {diaSeleccionado
                           ? `Cumplimiento acumulado al día ${diaSeleccionado}`
-                          : "Cumplimiento acumulado del mes"}
+                          : "Cumplimiento acumulado del período"}
                       </h2>
                     </div>
                     <span
@@ -2098,7 +2118,7 @@ export default function Dashboard() {
                     <KpiCard
                       titulo={
                         ultimoDia.dia
-                          ? `Día ${ultimoDia.dia} (últ. cierre)`
+                          ? `${formatearFecha(ultimoDia.fecha).slice(0, 5)} (últ. cierre)`
                           : "Último día"
                       }
                       valor={
@@ -2380,8 +2400,7 @@ export default function Dashboard() {
                   fontSize: "clamp(0.7rem, 1.4vh, 1rem)",
                 }}
               >
-                {MESES[mes]} {anio} · {formatearFecha(rango.inicio)} —{" "}
-                {formatearFecha(rango.fin)}
+                {etiquetaPeriodo}
               </p>
             </div>
           </div>
@@ -2412,7 +2431,7 @@ export default function Dashboard() {
                 <p className="text-slate-500 text-2xl text-center">
                   {rango.futuro
                     ? "El período seleccionado aún no ha ocurrido."
-                    : "Aún no hay días cerrados para este mes."}
+                    : "Aún no hay días cerrados para el período."}
                 </p>
               </div>
             ) : (
