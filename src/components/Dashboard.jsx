@@ -264,21 +264,22 @@ function calcularTiempos(registro, catalogoMap) {
   const tiempoOperativoNeto = piezastotales / eph;
   const tiempoUtil = tiempoOperativoNeto - piezasMalas / eph;
 
-  return { tiempoProgramado, tiempoOperativo, tiempoOperativoNeto, tiempoUtil };
+  return { tiempoProgramado, tiempoOperativo, tiempoOperativoNeto, tiempoUtil, minutosInterrupciones: planeados + noPlaneados };
 }
 
 /* OEE agregado por tiempos (no promedio de ratios) */
 function agregarOEE(calculos) {
-  let tp = 0, to = 0, ton = 0, tu = 0;
+  let tp = 0, to = 0, ton = 0, tu = 0, ti = 0;
   calculos.forEach((c) => {
     tp += c.tiempoProgramado;
+    ti += c.minutosInterrupciones;
     to += c.tiempoOperativo;
     ton += c.tiempoOperativoNeto;
     tu += c.tiempoUtil;
   });
 
   if (tp <= 0)
-    return { disponibilidad: null, desempeno: null, calidad: null, oee: null };
+    return { disponibilidad: null, desempeno: null, calidad: null, oee: null, interrupciones: null };
 
   const disponibilidad = to / tp;
   const desempeno = to > 0 ? ton / to : null;
@@ -288,7 +289,7 @@ function agregarOEE(calculos) {
       ? disponibilidad * desempeno * calidad
       : null;
 
-  return { disponibilidad, desempeno, calidad, oee };
+  return { disponibilidad, desempeno, calidad, oee, interrupciones: ti / tp };
 }
 
 /* =========================================================
@@ -2256,6 +2257,13 @@ export default function Dashboard() {
                     subtitulo="Indicador clave de confiabilidad"
                   />
 
+                  <div className="mt-4">
+                    <KpiCard
+                      titulo="% de Interrupciones · Meta ≤ 3%"
+                      valor={oee.interrupciones == null ? "—" : `${(oee.interrupciones * 100).toFixed(1)}%`}
+                      estado={oee.interrupciones == null ? "gris" : oee.interrupciones <= 1 - METAS.DISPONIBILIDAD + 1e-12 ? "verde" : "rojo"}
+                    />
+                  </div>
                   <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50 p-4">
                     <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-slate-500">
                       Lectura ejecutiva
