@@ -269,6 +269,7 @@ export default function KPIs() {
         tiempoOperativoNeto,
         perdidasCalidad,
         tiempoUtil,
+        interrupciones: (parosPlaneados + parosNoPlaneados) / tiempoProgramado,
         disponibilidad,
         desempeno,
         calidad,
@@ -356,6 +357,10 @@ export default function KPIs() {
     );
   }, [oeePorRegistro]);
 
+  const interrupcionesPonderadas = totales.tiempoProgramado > 0
+    ? (totales.parosPlaneados + totales.parosNoPlaneados) / totales.tiempoProgramado
+    : null;
+
   /* ---------- Atajos de fecha ---------- */
   const setHoy = () => {
     const hoy = new Date().toISOString().split("T")[0];
@@ -441,6 +446,7 @@ export default function KPIs() {
       "Piezas Malas": oee.piezasMalas,
       "Tiempo Operativo Neto (min)": oee.tiempoOperativoNeto.toFixed(1),
       "Tiempo Útil (min)": oee.tiempoUtil.toFixed(1),
+      "Interrupciones (%)": (oee.interrupciones * 100).toFixed(1),
       "Disponibilidad (%)": (oee.disponibilidad * 100).toFixed(1),
       "Desempeño (%)": (oee.desempeno * 100).toFixed(1),
       "Calidad (%)": (oee.calidad * 100).toFixed(1),
@@ -506,12 +512,19 @@ export default function KPIs() {
             <VelocimetroOEE valor={oeePonderado} />
           </div>
 
-          <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4">
             <KpiCard
               label="Disponibilidad"
               value={disponibilidadPonderada}
               color="indigo"
             />
+            <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+              <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 mb-1">% de Interrupciones</p>
+              <p className={`text-3xl font-bold ${interrupcionesPonderadas == null ? "text-slate-400" : interrupcionesPonderadas <= 0.03 + 1e-12 ? "text-emerald-600" : "text-rose-600"}`}>
+                {interrupcionesPonderadas == null ? "—" : pct(interrupcionesPonderadas)}
+              </p>
+              <p className="mt-2 text-xs text-slate-500">Meta ≤ 3% · {f1(totales.parosPlaneados + totales.parosNoPlaneados)} min de paro</p>
+            </div>
             <KpiCard
               label="Desempeño"
               value={desempenoPonderado}
@@ -610,6 +623,7 @@ export default function KPIs() {
                     <Th>T. Prog.</Th>
                     <Th>P. Plan.</Th>
                     <Th>P. No Plan.</Th>
+                    <Th>% Interrup.</Th>
                     <Th>P. Buenas</Th>
                     <Th>P. Malas</Th>
                     <Th>T. Oper.</Th>
@@ -680,6 +694,7 @@ export default function KPIs() {
                         <Td>{f1(oee.tiempoProgramado)}</Td>
                         <Td>{f1(oee.parosPlaneados)}</Td>
                         <Td>{f1(oee.parosNoPlaneados)}</Td>
+                        <Td>{pct(oee.interrupciones)}</Td>
                         <Td>{oee.piezasBuenas}</Td>
                         <Td>{oee.piezasMalas}</Td>
                         <Td>{f1(oee.tiempoOperativo)}</Td>
@@ -741,6 +756,7 @@ export default function KPIs() {
                     <Td>{f1(totales.tiempoProgramado)}</Td>
                     <Td>{f1(totales.parosPlaneados)}</Td>
                     <Td>{f1(totales.parosNoPlaneados)}</Td>
+                    <Td>{interrupcionesPonderadas == null ? "—" : pct(interrupcionesPonderadas)}</Td>
                     <td className="px-3 py-2" colSpan={2}></td>
                     <Td>{f1(totales.tiempoOperativo)}</Td>
                     <Td>{f1(totales.perdidaRitmo)}</Td>
